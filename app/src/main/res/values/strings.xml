@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tap &amp; Grab</string>
+    <string name="tile_label">Tap &amp; Grab</string>
+    <string name="share_label">Copy text from image</string>
+    <string name="service_summary">Copy text from anything on screen</string>
+    <string name="service_description">Reads the screen only when you turn Tap &amp; Grab on from Quick Settings or tap its floating button, so you can select and copy the text on it. Password fields are skipped. Nothing leaves your phone: the app has no internet access.</string>
+</resources>
