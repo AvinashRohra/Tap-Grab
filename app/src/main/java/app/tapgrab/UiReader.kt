@@ -7,14 +7,19 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 
+/** [bars]: where the status bar, navigation and keyboard are. */
+class ScreenText(val ui: List<UiText>, val bars: List<Box>)
+
 /** Collects the text apps expose for what is visible right now. Call from a worker thread. */
 object UiReader {
     private const val MAX_NODES = 5000
     private const val MAX_MS = 900L
 
-    fun read(service: AccessibilityService): List<UiText> {
+    fun read(service: AccessibilityService): ScreenText {
         if (Build.VERSION.SDK_INT >= 33) service.clearCache()
         val out = mutableListOf<UiText>()
+        val bars = mutableListOf<Box>()
+        val screen = service.resources.displayMetrics.let { it.widthPixels.toLong() * it.heightPixels }
         val above = mutableListOf<Box>() // windows covering the ones below them
         val deadline = SystemClock.uptimeMillis() + MAX_MS
         var count = 0
@@ -45,6 +50,9 @@ object UiReader {
                 if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
                 w.getBoundsInScreen(r)
                 val box = r.toBox()
+                // A tall system window is a notification panel, which people do want to copy from.
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                    (w.type == AccessibilityWindowInfo.TYPE_SYSTEM && box.area < screen / 8)) bars += box
                 w.root?.let { walk(it, box) }
                 above += box
             }
@@ -52,6 +60,6 @@ object UiReader {
         } catch (e: RuntimeException) {
             // The app closed or changed while being read. OCR still covers the picture.
         }
-        return out
+        return ScreenText(out, bars)
     }
 }

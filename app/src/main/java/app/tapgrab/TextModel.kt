@@ -19,8 +19,11 @@ data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
     operator fun plus(o: Box) = Box(min(l, o.l), min(t, o.t), max(r, o.r), max(b, o.b))
 }
 
-/** One selectable piece of text. [line] and [block] only group neighbours. */
-data class Item(val text: String, val box: Box, val line: Int, val block: Int)
+/**
+ * One selectable piece of text. [line] and [block] only group neighbours.
+ * [noise]: status bar, navigation or keyboard. [full]: the whole text when the screen cuts it off with "…".
+ */
+data class Item(val text: String, val box: Box, val line: Int, val block: Int, val noise: Boolean = false, val full: String? = null)
 
 data class OcrLine(val words: List<Pair<String, Box>>) {
     val box: Box get() = words.map { it.second }.reduce(Box::plus)
@@ -73,8 +76,8 @@ object TextModel {
      * OCR words inside a text element take that element's spelling, and elements OCR could
      * not read (low contrast, scripts like Tamil or Bengali) are added whole.
      */
-    fun words(ocr: List<OcrBlock>, ui: List<UiText>): List<Item> {
-        class W(var text: String, val box: Box, val line: Int, val block: Int, var drop: Boolean = false)
+    fun words(ocr: List<OcrBlock>, ui: List<UiText>, bars: List<Box> = emptyList()): List<Item> {
+        class W(var text: String, val box: Box, val line: Int, val block: Int, var drop: Boolean = false, var full: String? = null)
 
         val words = mutableListOf<W>()
         var line = 0
@@ -98,6 +101,8 @@ object TextModel {
                 extra += u
                 continue
             }
+            val cut = mine.lastOrNull()?.text?.let { it.endsWith("…") || it.endsWith("..") } == true
+            if (cut && !u.isLabel && matched > 0 && tokens.size > mine.size) mine.forEach { it.full = u.text.trim() }
             mine.forEachIndexed { i, w -> if (match[i] >= 0) w.text = tokens[match[i]] }
             if (mine.isEmpty() && !u.isLabel) {
                 val covered = ui.any { it !== u && !it.isLabel && it.box != u.box && u.box.contains(it.box) } ||
@@ -108,13 +113,13 @@ object TextModel {
         }
         // Regroup everything into blocks in reading order, renumbering lines.
         val groups = words.filter { !it.drop }.groupBy { it.block }.values
-            .map { g -> g.map { Triple(it.text, it.box, it.line) } } +
-            extra.map { listOf(Triple(it.text.trim(), it.box, 0)) }
+            .toList() +
+            extra.map { listOf(W(it.text.trim(), it.box, 0, -1)) }
         val out = mutableListOf<Item>()
         var ln = 0
-        readingOrder(groups) { g -> g.map { it.second }.reduce(Box::plus) }.forEachIndexed { bi, g ->
-            g.groupBy { it.third }.values.forEach { l ->
-                l.forEach { out += Item(it.first, it.second, ln, bi) }
+        readingOrder(groups) { g -> g.map { it.box }.reduce(Box::plus) }.forEachIndexed { bi, g ->
+            g.groupBy { it.line }.values.forEach { l ->
+                l.sortedBy { it.box.l }.forEach { w -> out += Item(w.text, w.box, ln, bi, bars.any { it.has(w.box.cx, w.box.cy) }, w.full) }
                 ln++
             }
         }
@@ -122,12 +127,12 @@ object TextModel {
     }
 
     /** Whole buttons, labels and text fields, including text cut off with "…". */
-    fun elements(ui: List<UiText>): List<Item> {
+    fun elements(ui: List<UiText>, bars: List<Box> = emptyList()): List<Item> {
         val seen = HashSet<Pair<String, Box>>()
         val list = ui.filter { it.text.isNotBlank() && seen.add(it.text.trim() to it.box) }
             // Skip a container that only repeats what an element inside it says.
             .let { all -> all.filter { u -> all.none { it !== u && it.box != u.box && u.box.contains(it.box) && u.text.trim() == it.text.trim() } } }
-        return readingOrder(list) { it.box }.mapIndexed { i, u -> Item(u.text.trim(), u.box, i, i) }
+        return readingOrder(list) { it.box }.mapIndexed { i, u -> Item(u.text.trim(), u.box, i, i, bars.any { it.has(u.box.cx, u.box.cy) }) }
     }
 
     /** Item under the finger; the smallest wins, otherwise the nearest within [slop]. */
@@ -148,26 +153,6 @@ object TextModel {
             if (dx <= slop && dy <= slop && dx + dy * 3 < bestD) { best = i; bestD = dx + dy * 3 }
         }
         return best
-    }
-
-    /** Selected items as text. [flow] joins wrapped lines inside a paragraph. */
-    fun join(items: List<Item>, on: (Int) -> Boolean, flow: Boolean): String {
-        val sb = StringBuilder()
-        var prev: Item? = null
-        items.forEachIndexed { i, it ->
-            if (!on(i)) return@forEachIndexed
-            val p = prev
-            if (p != null) {
-                val sameLine = p.line == it.line
-                val sameBlock = p.block == it.block
-                if (flow && sameBlock && !sameLine && p.text.length > 1 && p.text.endsWith("-") && it.text.firstOrNull()?.isLowerCase() == true) {
-                    sb.setLength(sb.length - 1) // re-join a hyphenated word
-                } else sb.append(if (sameLine || (flow && sameBlock)) " " else "\n")
-            }
-            sb.append(it.text)
-            prev = it
-        }
-        return sb.toString()
     }
 
     internal fun tokens(s: String) = s.split(Regex("\\s+")).filter { it.isNotEmpty() }

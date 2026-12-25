@@ -114,7 +114,7 @@ class CopyService : AccessibilityService() {
 
     /** Worker thread. */
     private fun process(bmp: Bitmap, copyAll: Boolean) {
-        val ui = UiReader.read(this) // before our own window covers the app
+        val screen = UiReader.read(this) // before our own window covers the app
         if (!copyAll) main.post { openPanel(bmp) }
         val ocr = try {
             Ocr.read(bmp, prefs.hindi)
@@ -122,14 +122,15 @@ class CopyService : AccessibilityService() {
             main.post { toast("Picture text couldn't be read; showing app text only") }
             emptyList()
         }
-        val words = TextModel.words(ocr, ui)
-        val elements = TextModel.elements(ui)
+        val words = TextModel.words(ocr, screen.ui, screen.bars)
+        val elements = TextModel.elements(screen.ui, screen.bars)
+        val found = Smart.find(words)
         main.post {
             if (copyAll) {
-                val text = TextModel.join(words, { true }, prefs.flow)
+                val text = Smart.text(words, prefs.format) { !words[it].noise }
                 if (text.isEmpty()) toast("No text found") else { copyText(text); toast("Copied everything on screen") }
                 finished()
-            } else panel?.show(words, elements)
+            } else panel?.show(words, elements, found)
         }
     }
 

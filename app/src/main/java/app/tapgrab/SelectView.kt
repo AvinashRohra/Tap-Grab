@@ -20,7 +20,7 @@ import kotlin.math.min
 
 /**
  * A still picture with selectable text on top.
- * Tap a word; drag across words; drag from an empty spot for a box; double tap a paragraph;
+ * Tap a word (or a whole phone number, link or code); drag across words; drag the round handles to adjust; drag from an empty spot for a box; double tap a paragraph;
  * hold for a line; two fingers to zoom and move.
  */
 @SuppressLint("ViewConstructor")
@@ -32,6 +32,8 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
 
     var items: List<Item> = emptyList()
         private set
+    /** Recognised things, so one tap takes all the words of a phone number or link. */
+    private var found: List<Entity> = emptyList()
     private var on = BooleanArray(0)
 
     private val m = Matrix()
@@ -55,6 +57,7 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
     private var last = -1
     private var dragging = false
     private var multi = false
+    private var resizing = false
     private var handled = false
     private var before = BooleanArray(0)
     private var band: RectF? = null
@@ -63,8 +66,9 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
         contentDescription = "Captured screen. Use the All and Copy buttons to copy its text."
     }
 
-    fun setItems(list: List<Item>) {
+    fun setItems(list: List<Item>, known: List<Entity> = emptyList()) {
         items = list
+        found = known.filter { it.kind != Kind.ADDRESS }
         on = BooleanArray(list.size)
         anchor = -1
         dragging = false
@@ -72,10 +76,16 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
         changed()
     }
 
-    fun selectAll() { on.fill(true); changed() }
+    /** Everything except the status bar, navigation and keyboard, unless that is all there is. */
+    fun selectAll() {
+        val real = items.any { !it.noise }
+        items.forEachIndexed { i, it -> on[i] = !real || !it.noise }
+        changed()
+    }
+    fun isOn(i: Int) = on.getOrElse(i) { false }
     fun clear() { on.fill(false); changed() }
     fun count() = on.count { it }
-    fun text(flow: Boolean) = TextModel.join(items, { on[it] }, flow)
+    fun text(format: Smart.Format) = Smart.text(items, format) { on[it] }
 
     private fun changed() { invalidate(); onChange() }
 
@@ -98,7 +108,45 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
             c.drawRoundRect(rf, rad, rad, if (on[i]) chosen else hint)
             c.drawRoundRect(rf, rad, rad, if (on[i]) chosenEdge else hintEdge)
         }
+        ends()?.let { (a, b) ->
+            knob(a, true); c.drawCircle(pt[0], pt[1], knobR, knobFill); c.drawCircle(pt[0], pt[1], knobR, knobEdge)
+            knob(b, false); c.drawCircle(pt[0], pt[1], knobR, knobFill); c.drawCircle(pt[0], pt[1], knobR, knobEdge)
+        }
         band?.let { c.drawRect(it, boxPaint) }
+    }
+
+    private val knobR = context.dp(9).toFloat()
+    private val knobFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF087A5B.toInt() }
+    private val knobEdge = Paint(boxPaint)
+
+    /** First and last selected word when they form one unbroken stretch; only then are there handles. */
+    private fun ends(): Pair<Int, Int>? {
+        val a = on.indexOfFirst { it }
+        if (a < 0) return null
+        val b = on.indexOfLast { it }
+        for (i in a..b) if (!on[i]) return null
+        return a to b
+    }
+
+    /** Puts the centre of a handle in [pt]: under the start of the first word or the end of the last. */
+    private fun knob(i: Int, start: Boolean) {
+        val b = items[i].box
+        pt[0] = (if (start) b.l else b.r).toFloat()
+        pt[1] = b.b.toFloat()
+        m.mapPoints(pt)
+        pt[0] += if (start) -knobR * 0.6f else knobR * 0.6f
+        pt[1] += knobR * 0.9f
+    }
+
+    /** The fixed end of the selection if (x, y) is on a handle, or -1. */
+    private fun grabbedKnob(x: Float, y: Float): Int {
+        val (a, b) = ends() ?: return -1
+        val reach = context.dp(22)
+        knob(b, false)
+        val db = hypot(pt[0] - x, pt[1] - y)
+        knob(a, true)
+        val da = hypot(pt[0] - x, pt[1] - y)
+        return if (min(da, db) > reach) -1 else if (db <= da) a else b
     }
 
     private fun toImage(x: Float, y: Float): Pair<Int, Int> {
@@ -118,7 +166,11 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
         override fun onDown(e: MotionEvent) = true
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             val i = hit(e.x, e.y)
-            if (i >= 0 && !multi) { on[i] = !on[i]; changed() }
+            if (i >= 0 && !multi) {
+                val whole = if (on[i]) null else found.filter { i in it.items }.minByOrNull { it.kind.ordinal }
+                if (whole != null) whole.items.forEach { on[it] = true } else on[i] = !on[i]
+                changed()
+            }
             return true
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -185,7 +237,9 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x; downY = e.y
                 multi = false; dragging = false; handled = false; band = null
-                anchor = hit(e.x, e.y)
+                val fixed = grabbedKnob(e.x, e.y)
+                resizing = fixed >= 0
+                anchor = if (resizing) fixed else hit(e.x, e.y)
                 last = -1
                 before = on.copyOf()
             }
@@ -196,7 +250,8 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> if (!multi && !handled) {
                 if (!dragging && hypot(e.x - downX, e.y - downY) > slop) dragging = true
-                if (dragging && before.size == on.size) drag(e.x, e.y)
+                // A handle sits below its word, so aim a little above the finger.
+                if (dragging && before.size == on.size) drag(e.x, if (resizing) e.y - knobR * 2 else e.y)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 band = null
@@ -212,8 +267,9 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
             val (ix, iy) = toImage(x, y)
             val i = TextModel.nearest(items, ix, iy, reach(60))
             if (i < 0 || i == last) return
+            if (last >= 0) performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
             last = i
-            before.copyInto(on)
+            if (resizing) on.fill(false) else before.copyInto(on)
             for (k in min(anchor, i)..max(anchor, i)) on[k] = true
         } else {
             val b = RectF(min(downX, x), min(downY, y), max(downX, x), max(downY, y))

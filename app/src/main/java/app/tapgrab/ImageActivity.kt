@@ -29,7 +29,8 @@ class ImageActivity : Activity() {
                     if (!isDestroyed) panel = SelectPanel(this, bmp, ::finish).also { setContentView(it) }
                 }
                 val words = TextModel.words(Ocr.read(bmp, hindi), emptyList())
-                runOnUiThread { panel?.show(words, emptyList()) }
+                val found = Smart.find(words)
+                runOnUiThread { panel?.show(words, emptyList(), found) }
             } catch (e: Exception) {
                 runOnUiThread { toast("Couldn't read that image"); finish() }
             }

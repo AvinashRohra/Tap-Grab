@@ -11,7 +11,7 @@ class TextModelTest {
         return OcrLine(s.split(" ").map { w -> (w to Box(l, y, l + w.length * 10, y + 20)).also { l += (w.length + 1) * 10 } })
     }
     private fun block(vararg l: OcrLine) = OcrBlock(l.toList())
-    private fun all(items: List<Item>, flow: Boolean = false) = TextModel.join(items, { true }, flow)
+    private fun all(items: List<Item>) = Smart.text(items, Smart.Format.LINES) { true }
 
     @Test fun ocrMistakesTakeTheAppsSpelling() {
         val ocr = listOf(block(line("He1lo wor1d from", 0, 0), line("Pune", 0, 30)))
@@ -43,11 +43,6 @@ class TextModelTest {
     @Test fun rowsReadLeftToRight() {
         val ocr = listOf(block(line("right", 300, 0)), block(line("below", 0, 50)), block(line("left", 0, 3)))
         assertEquals("left\nright\nbelow", all(TextModel.words(ocr, emptyList())))
-    }
-    @Test fun flowJoinsWrappedLinesAndHyphens() {
-        val items = TextModel.words(listOf(block(line("a photo-", 0, 0), line("graph of", 0, 30), line("rain", 0, 60)), block(line("Next", 0, 200))), emptyList())
-        assertEquals("a photograph of rain\nNext", all(items, true))
-        assertEquals("a photo-\ngraph of\nrain\nNext", all(items))
     }
     @Test fun containersRepeatingAChildAreSkipped() {
         val ui = listOf(UiText("Pay", Box(0, 0, 200, 80), true), UiText("Pay", Box(50, 20, 100, 60), false), UiText("Cut off title in full", Box(0, 100, 90, 120), false))
