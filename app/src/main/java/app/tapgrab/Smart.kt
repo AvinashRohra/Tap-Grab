@@ -197,10 +197,11 @@ object Smart {
         return out
     }
 
-    fun text(items: List<Item>, format: Format, on: (Int) -> Boolean): String {
+    /** [exact]: keep every chosen character, for selections the person adjusted by hand. */
+    fun text(items: List<Item>, format: Format, exact: Boolean = false, on: (Int) -> Boolean): String {
         val sel = items.filterIndexed { i, _ -> on(i) }
         if (sel.isEmpty()) return ""
-        if (sel.size == 1) return tidy(sel[0].text)
+        if (sel.size == 1) return if (exact) sel[0].text else tidy(sel[0].text)
         if (format == Format.ONE_LINE) return sel.joinToString(" ") { it.text }.replace(Regex("\\s+"), " ").trim()
         val cellOf = cellNumbers(items)
         val lines = sel.groupBy { it.line }.values.map { Line(it, it.first().block, cellOf) }

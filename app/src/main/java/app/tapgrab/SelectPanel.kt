@@ -18,7 +18,7 @@ import android.widget.TextView
 
 /** The picture, its text and the toolbar. Used over other apps and for shared images. */
 @SuppressLint("ViewConstructor")
-class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Unit) : FrameLayout(context) {
+class SelectPanel(context: Context, bitmap: Bitmap, scroll: ((List<Item>, Item?) -> Unit)?, private val close: () -> Unit) : FrameLayout(context) {
     private val prefs = Prefs(context)
     private val view = SelectView(context, bitmap)
     private val status = TextView(context)
@@ -27,17 +27,16 @@ class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Uni
     private val chipScroll = HorizontalScrollView(context)
     private val actions = LinearLayout(context)
     private val actionScroll = HorizontalScrollView(context)
-    private val mode: TextView
+    private val scrollOn: TextView
     private val all: TextView
     private val format: TextView
     private val special: TextView
     private val full: TextView
     private val add: TextView
     private var words: List<Item> = emptyList()
-    private var elements: List<Item> = emptyList()
     private var found: List<Entity> = emptyList()
-    private var showElements = false
     private var ready = false
+    private var canScroll = false
 
     init {
         isFocusableInTouchMode = true
@@ -84,10 +83,13 @@ class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Uni
         card.addView(actionScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val base = LinearLayout(context)
-        all = context.button("Select all", false) { if (view.count() > 0) view.clear() else view.selectAll() }
-        mode = context.button("", false) { showElements = !showElements; load() }
+        all = context.button("Select all", false) { if (view.any()) view.clear() else view.selectAll() }
+        // Starts at the selection, or at the top of the page when nothing is selected.
+        scrollOn = context.button("Scroll & copy", false) { scroll?.invoke(words, view.first()) }
+        scrollOn.visibility = View.GONE
+        canScroll = scroll != null
         base.addView(all)
-        base.addView(mode)
+        base.addView(scrollOn)
         base.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
         base.addView(context.button("Close", false) { close() })
         card.addView(base, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -110,12 +112,10 @@ class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Uni
         refresh()
     }
 
-    fun show(words: List<Item>, elements: List<Item>, found: List<Entity>) {
+    fun show(words: List<Item>, found: List<Entity>) {
         this.words = words
-        this.elements = elements
         this.found = found
         ready = true
-        showElements = words.isEmpty() && elements.isNotEmpty()
         chips.removeAllViews()
         for (e in Smart.suggestions(words, found)) {
             val short = e.value.replace('\n', ' ').let { if (it.length > 28) it.take(27) + "…" else it }
@@ -124,17 +124,15 @@ class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Uni
             chip.contentDescription = "Copy ${e.kind.label}: ${e.value}"
             chips.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = context.dp(8) })
         }
-        load()
+        view.setItems(words, found)
     }
 
-    private fun load() = if (showElements) view.setItems(elements) else view.setItems(words, found)
-
     /** The recognised thing that is exactly what is selected. */
-    private fun one(): Entity? = if (showElements) null else Smart.only(words, found) { view.isOn(it) }
+    private fun one(): Entity? = Smart.only(words, found) { view.isWhole(it) }.takeIf { it != null && view.count() == it.items.count() }
 
     /** The complete text, when everything selected is part of one text the app cut short. */
     private fun cutOff(): String? =
-        view.items.filterIndexed { i, _ -> view.isOn(i) }.map { it.full }.distinct().singleOrNull()
+        view.chosenItems().map { it.full }.distinct().singleOrNull()
 
     private fun selected(): String = one()?.value ?: view.text(prefs.format)
 
@@ -144,9 +142,8 @@ class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Uni
         status.text = when {
             !ready -> "Reading the text…"
             !any -> "No text found here. Protected video and some banking apps show up black to other apps."
-            n == 0 && showElements -> "Tap a button, label or paragraph to select all of its text."
-            n == 0 && chips.childCount > 0 -> "Tap below to copy it, or pick any text on the screen."
-            n == 0 -> "Tap a word or drag across several. Double tap takes the paragraph."
+            n == 0 && chips.childCount > 0 -> "Tap one to copy it, or drag across any text."
+            n == 0 -> "Tap a word or drag across the text you want."
             else -> selected()
         }
         chipScroll.visibility = if (n == 0 && chips.childCount > 0) View.VISIBLE else View.GONE
@@ -160,8 +157,7 @@ class SelectPanel(context: Context, bitmap: Bitmap, private val close: () -> Uni
         format.visibility = if (n > 1 && e == null) View.VISIBLE else View.GONE
         all.text = if (n > 0) "Clear" else "Select all"
         all.visibility = if (any) View.VISIBLE else View.GONE
-        mode.visibility = if (words.isNotEmpty() && elements.isNotEmpty()) View.VISIBLE else View.GONE
-        mode.text = if (showElements) "Pick words" else "Pick elements"
+        scrollOn.visibility = if (canScroll && ready) View.VISIBLE else View.GONE
         // Move away from the text being selected.
         val lp = card.layoutParams as? LayoutParams ?: return
         val g = if (n > 0 && view.lastTouchY > 0.6f) Gravity.TOP else Gravity.BOTTOM

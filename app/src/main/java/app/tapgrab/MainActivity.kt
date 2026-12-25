@@ -62,7 +62,7 @@ class MainActivity : Activity() {
             }
         }
         ready.addView(power, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        ready.addView(label("When this is on, a small button floats over your apps. Tap the floating button to freeze the screen and pick text. Hold it to copy everything at once. Drag it anywhere along the edge.", 15f, false), gap(8))
+        ready.addView(label("When this is on, a small button floats over your apps. Tap the floating button to freeze the screen, then select text the usual way. Tap Scroll & copy for a long page. Hold the button to copy everything on screen. Drag it anywhere along the edge.", 15f, false), gap(8))
         tryIt = row(button("Try it on this screen", true) { CopyService.instance?.capture(false) })
         ready.addView(tryIt, gap(14))
         ready.addView(label("Add the same switch to Quick Settings to turn it on and off from the notification bar. Turning it on there also picks up the screen you are on.", 15f, false), gap(14))

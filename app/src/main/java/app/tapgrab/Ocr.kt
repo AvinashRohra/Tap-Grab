@@ -25,8 +25,13 @@ object Ocr {
 
     private fun blocks(t: Text): List<OcrBlock> = t.textBlocks.mapNotNull { block ->
         val lines = block.lines.mapNotNull { line ->
-            val words = line.elements.mapNotNull { e -> e.boundingBox?.let { r -> e.text to r.toBox() } }
-            if (words.isEmpty()) null else OcrLine(words)
+            val seen = line.elements.filter { it.boundingBox != null }
+            val words = seen.map { it.text to it.boundingBox!!.toBox() }
+            // Where each letter ends, so a selection can stop between any two letters.
+            val edges = seen.map { e ->
+                e.symbols.mapNotNull { it.boundingBox?.right }.takeIf { x -> x.size == e.text.length && x.zipWithNext().all { (a, b) -> a <= b } }
+            }
+            if (words.isEmpty()) null else OcrLine(words, edges)
         }
         if (lines.isEmpty()) null else OcrBlock(lines)
     }

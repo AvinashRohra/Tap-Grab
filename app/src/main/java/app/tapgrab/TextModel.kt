@@ -21,11 +21,25 @@ data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
 
 /**
  * One selectable piece of text. [line] and [block] only group neighbours.
+ * [edges]: where each character ends across the word, when known; used to select part of a word.
  * [noise]: status bar, navigation or keyboard. [full]: the whole text when the screen cuts it off with "…".
  */
-data class Item(val text: String, val box: Box, val line: Int, val block: Int, val noise: Boolean = false, val full: String? = null)
+data class Item(val text: String, val box: Box, val line: Int, val block: Int, val noise: Boolean = false, val full: String? = null, val edges: List<Int>? = null) {
+    /** Horizontal position of the caret before character [i]. */
+    fun x(i: Int): Int = when {
+        i <= 0 -> box.l
+        i >= text.length -> box.r
+        edges != null && edges.size == text.length -> edges[i - 1]
+        else -> box.l + box.w * i / text.length
+    }
+}
 
-data class OcrLine(val words: List<Pair<String, Box>>) {
+/** A place between two characters. */
+data class Caret(val item: Int, val ch: Int) : Comparable<Caret> {
+    override fun compareTo(other: Caret) = compareValuesBy(this, other, { it.item }, { it.ch })
+}
+
+data class OcrLine(val words: List<Pair<String, Box>>, val edges: List<List<Int>?> = emptyList()) {
     val box: Box get() = words.map { it.second }.reduce(Box::plus)
 }
 data class OcrBlock(val lines: List<OcrLine>) {
@@ -77,12 +91,12 @@ object TextModel {
      * not read (low contrast, scripts like Tamil or Bengali) are added whole.
      */
     fun words(ocr: List<OcrBlock>, ui: List<UiText>, bars: List<Box> = emptyList()): List<Item> {
-        class W(var text: String, val box: Box, val line: Int, val block: Int, var drop: Boolean = false, var full: String? = null)
+        class W(var text: String, var box: Box, val line: Int, val block: Int, var drop: Boolean = false, var full: String? = null, var edges: List<Int>? = null)
 
         val words = mutableListOf<W>()
         var line = 0
         ocr.forEachIndexed { bi, b ->
-            b.lines.forEach { l -> l.words.forEach { words += W(it.first, it.second, line, bi) }; line++ }
+            b.lines.forEach { l -> l.words.forEachIndexed { k, it -> words += W(it.first, it.second, line, bi, edges = l.edges.getOrNull(k)) }; line++ }
         }
         val owner = arrayOfNulls<UiText>(words.size)
         words.forEachIndexed { i, w ->
@@ -93,8 +107,8 @@ object TextModel {
             val mine = words.indices.filter { owner[it] === u }.map { words[it] }
             val tokens = tokens(u.text)
             if (tokens.isEmpty()) continue
-            val match = align(mine.map { it.text }, tokens)
-            val matched = match.count { it >= 0 }
+            val (match, joined) = align(mine.map { it.text }, tokens)
+            val matched = match.count { it.isNotEmpty() }
             val foreign = !u.isLabel && !ocrCanRead(u.text)
             if (foreign && matched * 2 < tokens.size) {
                 mine.forEach { it.drop = true }
@@ -103,7 +117,20 @@ object TextModel {
             }
             val cut = mine.lastOrNull()?.text?.let { it.endsWith("…") || it.endsWith("..") } == true
             if (cut && !u.isLabel && matched > 0 && tokens.size > mine.size) mine.forEach { it.full = u.text.trim() }
-            mine.forEachIndexed { i, w -> if (match[i] >= 0) w.text = tokens[match[i]] }
+            mine.forEachIndexed { i, w ->
+                if (match[i].isEmpty()) return@forEachIndexed
+                val t = match[i].joinToString(" ") { tokens[it] }
+                if (i in joined && mine[i + 1].line == w.line) {
+                    // Recognition split one word in two: put it back together.
+                    w.box = w.box + mine[i + 1].box
+                    w.edges = null
+                    mine[i + 1].drop = true
+                    w.text = t
+                } else if (i !in joined && (i == 0 || (i - 1) !in joined)) {
+                    if (t.length != w.text.length) w.edges = null
+                    w.text = t
+                }
+            }
             if (mine.isEmpty() && !u.isLabel) {
                 val covered = ui.any { it !== u && !it.isLabel && it.box != u.box && u.box.contains(it.box) } ||
                     words.any { u.box.has(it.box.cx, it.box.cy) } ||
@@ -119,40 +146,66 @@ object TextModel {
         var ln = 0
         readingOrder(groups) { g -> g.map { it.box }.reduce(Box::plus) }.forEachIndexed { bi, g ->
             g.groupBy { it.line }.values.forEach { l ->
-                l.sortedBy { it.box.l }.forEach { w -> out += Item(w.text, w.box, ln, bi, bars.any { it.has(w.box.cx, w.box.cy) }, w.full) }
+                l.sortedBy { it.box.l }.forEach { w -> out += Item(w.text, w.box, ln, bi, bars.any { it.has(w.box.cx, w.box.cy) }, w.full, w.edges) }
                 ln++
             }
         }
         return out
     }
 
-    /** Whole buttons, labels and text fields, including text cut off with "…". */
-    fun elements(ui: List<UiText>, bars: List<Box> = emptyList()): List<Item> {
-        val seen = HashSet<Pair<String, Box>>()
-        val list = ui.filter { it.text.isNotBlank() && seen.add(it.text.trim() to it.box) }
-            // Skip a container that only repeats what an element inside it says.
-            .let { all -> all.filter { u -> all.none { it !== u && it.box != u.box && u.box.contains(it.box) && u.text.trim() == it.text.trim() } } }
-        return readingOrder(list) { it.box }.mapIndexed { i, u -> Item(u.text.trim(), u.box, i, i, bars.any { it.has(u.box.cx, u.box.cy) }) }
-    }
-
-    /** Item under the finger; the smallest wins, otherwise the nearest within [slop]. */
-    fun hit(items: List<Item>, x: Int, y: Int, slop: Int): Int {
-        var best = -1
-        var bestArea = Long.MAX_VALUE
-        items.forEachIndexed { i, it -> if (it.box.has(x, y) && it.box.area < bestArea) { best = i; bestArea = it.box.area } }
-        return if (best >= 0) best else nearest(items, x, y, slop)
-    }
-
-    fun nearest(items: List<Item>, x: Int, y: Int, slop: Int): Int {
-        var best = -1
-        var bestD = Int.MAX_VALUE
-        items.forEachIndexed { i, it ->
-            val dx = max(0, max(it.box.l - x, x - it.box.r))
-            val dy = max(0, max(it.box.t - y, y - it.box.b))
-            // Vertical distance counts more, so a drag stays on its line.
-            if (dx <= slop && dy <= slop && dx + dy * 3 < bestD) { best = i; bestD = dx + dy * 3 }
+    /**
+     * The caret position closest to (x, y): first the closest line, then the closest letter on it.
+     * Works anywhere on screen, like selecting text in a normal app.
+     */
+    fun caretAt(items: List<Item>, x: Int, y: Int): Caret? {
+        val line = lineAt(items, x, y) ?: return null
+        var best: Caret? = null
+        var gap = Int.MAX_VALUE
+        for (i in line) for (c in 0..items[i].text.length) {
+            val d = abs(items[i].x(c) - x)
+            if (d < gap) { gap = d; best = Caret(i, c) }
         }
         return best
+    }
+
+    /** The word at (x, y), or -1 when that is further than [slop] from any text. */
+    fun wordAt(items: List<Item>, x: Int, y: Int, slop: Int): Int {
+        val line = lineAt(items, x, y) ?: return -1
+        val i = line.minByOrNull { max(0, max(items[it].box.l - x, x - items[it].box.r)) }!!
+        val b = items[i].box
+        return if (max(b.l - x, x - b.r) <= slop && max(b.t - y, y - b.b) <= slop) i else -1
+    }
+
+    private fun lineAt(items: List<Item>, x: Int, y: Int): IntRange? {
+        var best: IntRange? = null
+        var gap = Long.MAX_VALUE
+        var i = 0
+        while (i < items.size) {
+            var e = i
+            var b = items[i].box
+            while (e + 1 < items.size && items[e + 1].line == items[i].line) { e++; b += items[e].box }
+            val dx = max(0, max(b.l - x, x - b.r)).toLong()
+            val dy = max(0, max(b.t - y, y - b.b)).toLong()
+            // Up and down count more than sideways, so a drag past the end of a line stays on it.
+            val d = dx + dy * 4
+            if (d < gap) { gap = d; best = i..e }
+            i = e + 1
+        }
+        return best
+    }
+
+    /** The items between two carets, with the first and last cut to the chosen letters. */
+    fun cut(items: List<Item>, from: Caret, to: Caret): Map<Int, Item> {
+        val out = LinkedHashMap<Int, Item>()
+        for (i in from.item..to.item) {
+            val it = items[i]
+            val a = if (i == from.item) from.ch else 0
+            val b = if (i == to.item) to.ch else it.text.length
+            if (a >= b) continue
+            out[i] = if (a == 0 && b == it.text.length) it
+                else it.copy(text = it.text.substring(a, b).trim(), box = Box(it.x(a), it.box.t, it.x(b), it.box.b), edges = null)
+        }
+        return out.filterValues { it.text.isNotEmpty() }
     }
 
     internal fun tokens(s: String) = s.split(Regex("\\s+")).filter { it.isNotEmpty() }
@@ -165,29 +218,49 @@ object TextModel {
         return ok * 2 >= letters.length
     }
 
-    /** For each OCR word, the index of the matching token in order, or -1. */
-    internal fun align(ocr: List<String>, tok: List<String>): IntArray {
-        val res = IntArray(ocr.size) { -1 }
+    /**
+     * Matches OCR words to the app's own words, in order. Recognition sometimes splits one word in two
+     * or runs two together, so both are allowed. Returns the matching words for each OCR word, and
+     * which OCR words form one word with the next.
+     */
+    internal fun align(ocr: List<String>, tok: List<String>): Pair<List<List<Int>>, Set<Int>> {
+        val res = MutableList(ocr.size) { emptyList<Int>() }
+        val joined = mutableSetOf<Int>()
         val n = ocr.size
         val m = tok.size
-        if (n == 0 || m == 0 || n.toLong() * m > 300_000) return res
-        val sim = Array(n) { i -> FloatArray(m) { j -> similarity(ocr[i], tok[j]) } }
-        val dp = Array(n + 1) { FloatArray(m + 1) }
+        if (n == 0 || m == 0 || n.toLong() * m > 300_000) return res to joined
+        fun score(a: String, b: String) = similarity(a, b).let { if (it >= 0.6f) it else -1f }
+        val dp = Array(n + 2) { FloatArray(m + 2) }
+        val how = Array(n + 1) { ByteArray(m + 1) }
         for (i in n - 1 downTo 0) for (j in m - 1 downTo 0) {
-            val take = if (sim[i][j] >= 0.6f) sim[i][j] + dp[i + 1][j + 1] else -1f
-            dp[i][j] = max(take, max(dp[i + 1][j], dp[i][j + 1]))
+            var v = dp[i + 1][j]
+            var h = 1
+            if (dp[i][j + 1] > v) { v = dp[i][j + 1]; h = 2 }
+            val one = score(ocr[i], tok[j])
+            if (one > 0 && one + dp[i + 1][j + 1] >= v) { v = one + dp[i + 1][j + 1]; h = 3 }
+            if (one < 1f) {
+                if (i + 1 < n && ocr[i].length + ocr[i + 1].length <= tok[j].length + 2) {
+                    val s = similarity(ocr[i] + ocr[i + 1], tok[j])
+                    if (s >= 0.8f && s * 1.5f + dp[i + 2][j + 1] > v) { v = s * 1.5f + dp[i + 2][j + 1]; h = 4 }
+                }
+                if (j + 1 < m && tok[j].length + tok[j + 1].length <= ocr[i].length + 2) {
+                    val s = similarity(ocr[i], tok[j] + tok[j + 1])
+                    if (s >= 0.8f && s * 1.5f + dp[i + 1][j + 2] > v) { v = s * 1.5f + dp[i + 1][j + 2]; h = 5 }
+                }
+            }
+            dp[i][j] = v
+            how[i][j] = h.toByte()
         }
         var i = 0
         var j = 0
-        while (i < n && j < m) {
-            val take = if (sim[i][j] >= 0.6f) sim[i][j] + dp[i + 1][j + 1] else -1f
-            when {
-                take >= 0 && take >= dp[i][j] - 1e-4f -> { res[i] = j; i++; j++ }
-                dp[i + 1][j] >= dp[i][j + 1] -> i++
-                else -> j++
-            }
+        while (i < n && j < m) when (how[i][j].toInt()) {
+            1 -> i++
+            2 -> j++
+            3 -> { res[i] = listOf(j); i++; j++ }
+            4 -> { res[i] = listOf(j); res[i + 1] = listOf(j); joined += i; i += 2; j++ }
+            else -> { res[i] = listOf(j, j + 1); i++; j += 2 }
         }
-        return res
+        return res to joined
     }
 
     internal fun similarity(a: String, b: String): Float {

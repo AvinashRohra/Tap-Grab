@@ -21,15 +21,14 @@ Needs Android 11 or later.
 | Hold the floating button | Copies everything on screen |
 | Tap a suggestion | Copies a code, phone number, link, UPI ID, email, order number, address or amount found on screen |
 | Tap a word | Selects it, or the whole phone number, link or code it belongs to |
-| Double tap / hold a word | Selects the paragraph / the line |
-| Drag across words | Selects the range |
-| Drag the round handles | Adjusts where the selection starts and ends |
+| Drag across text | Selects it in one flow, across lines |
+| Drag a handle | Moves that end letter by letter |
+| Double tap | Selects the paragraph |
+| Scroll & copy | Scrolls the page by itself and copies all of it, from the selected word or the top. Touch the screen to scroll by hand instead |
 | Add to last | Joins this text to your last copy and drops lines both screens show. Scroll, grab, repeat |
 | Full text | Copies the complete text when the app cut it off with "…" |
 | Format | Smart (rejoins wrapped lines, keeps lists, pastes tables as columns), Line by line, or One line |
-| Drag from an empty spot | Selects everything in the box |
 | Two fingers | Zoom and move |
-| Pick elements | Takes whole buttons and labels, including text cut off with "…" |
 | Share a picture to Tap & Grab | Copies text from that picture |
 
 ## Limits

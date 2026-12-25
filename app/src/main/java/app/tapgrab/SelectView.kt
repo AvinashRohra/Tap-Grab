@@ -14,14 +14,16 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.Magnifier
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * A still picture with selectable text on top.
- * Tap a word (or a whole phone number, link or code); drag across words; drag the round handles to adjust; drag from an empty spot for a box; double tap a paragraph;
- * hold for a line; two fingers to zoom and move.
+ * A still picture whose text can be selected like text in any app: one highlight that flows
+ * across lines, with two handles that move letter by letter.
+ * Tap a word (or a whole phone number or link), drag across text, double tap a paragraph,
+ * two fingers to zoom and move, tap an empty spot to clear.
  */
 @SuppressLint("ViewConstructor")
 class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
@@ -32,62 +34,86 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
 
     var items: List<Item> = emptyList()
         private set
-    /** Recognised things, so one tap takes all the words of a phone number or link. */
     private var found: List<Entity> = emptyList()
-    private var on = BooleanArray(0)
+
+    private var from: Caret? = null
+    private var to: Caret? = null
+    /** What is selected, with the first and last word cut to the chosen letter. */
+    private var chosen: Map<Int, Item> = emptyMap()
+    private var exact = false
 
     private val m = Matrix()
     private val inv = Matrix()
     private var fit = 1f
     private val pic = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x4DB9F6E0 }
-    private val hintEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x99087A5B.toInt(); style = Paint.Style.STROKE; strokeWidth = context.dp(1).toFloat()
+    private val dim = 0x40000000
+    private val lineGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2EFFFFFF }
+    private val highlight = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x7033B58C }
+    private val knobFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF0E8C68.toInt() }
+    private val stem = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF0E8C68.toInt(); strokeWidth = context.dp(2).toFloat() }
+    private val knobEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = context.dp(2).toFloat()
     }
-    private val chosen = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x8012B886.toInt() }
-    private val chosenEdge = Paint(hintEdge).apply { color = 0xFF087A5B.toInt(); strokeWidth = context.dp(2).toFloat() }
-    private val boxPaint = Paint(hintEdge).apply { color = Color.WHITE; strokeWidth = context.dp(2).toFloat() }
+    private val knobR = context.dp(9).toFloat()
     private val rf = RectF()
     private val pt = FloatArray(2)
+    private var lineBoxes: Map<Int, Box> = emptyMap()
 
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private val lens = Magnifier.Builder(this).build()
     private var downX = 0f
     private var downY = 0f
-    private var anchor = -1
-    private var last = -1
     private var dragging = false
     private var multi = false
-    private var resizing = false
-    private var handled = false
-    private var before = BooleanArray(0)
-    private var band: RectF? = null
+    private var anchorWord = -1
+    private var fixed: Caret? = null // the end that stays put while a handle is dragged
+    private var grabDx = 0f
+    private var grabDy = 0f
+    private var before: Pair<Caret?, Caret?> = null to null
 
     init {
-        contentDescription = "Captured screen. Use the All and Copy buttons to copy its text."
+        contentDescription = "Captured screen. Use Select all and Copy to copy its text."
     }
 
-    fun setItems(list: List<Item>, known: List<Entity> = emptyList()) {
+    fun setItems(list: List<Item>, known: List<Entity>) {
         items = list
         found = known.filter { it.kind != Kind.ADDRESS }
-        on = BooleanArray(list.size)
-        anchor = -1
-        dragging = false
-        band = null
-        changed()
+        lineBoxes = list.groupBy { it.line }.mapValues { e -> e.value.map { it.box }.reduce(Box::plus) }
+        clear()
     }
 
     /** Everything except the status bar, navigation and keyboard, unless that is all there is. */
     fun selectAll() {
-        val real = items.any { !it.noise }
-        items.forEachIndexed { i, it -> on[i] = !real || !it.noise }
+        val real = items.indices.filter { !items[it].noise }.ifEmpty { items.indices.toList() }
+        if (real.isEmpty()) return
+        exact = false
+        from = Caret(real.first(), 0)
+        to = Caret(real.last(), items[real.last()].text.length)
+        chosen = real.associateWith { items[it] }
         changed()
     }
-    fun isOn(i: Int) = on.getOrElse(i) { false }
-    fun clear() { on.fill(false); changed() }
-    fun count() = on.count { it }
-    fun text(format: Smart.Format) = Smart.text(items, format) { on[it] }
+    fun clear() { from = null; to = null; chosen = emptyMap(); changed() }
+    fun any() = chosen.isNotEmpty()
+    fun count() = chosen.size
+    /** True when the word is selected from its first letter to its last. */
+    fun isWhole(i: Int) = chosen[i]?.let { it.text.length == items[i].text.length } ?: false
+    fun chosenItems(): Collection<Item> = chosen.values
+    fun first(): Item? = chosen.values.firstOrNull()
+    fun text(format: Smart.Format) =
+        Smart.text(items.mapIndexed { i, it -> chosen[i] ?: it }, format, exact) { it in chosen }
 
     private fun changed() { invalidate(); onChange() }
+
+    private fun select(a: Caret, b: Caret, byLetter: Boolean) {
+        val lo = minOf(a, b)
+        val hi = maxOf(a, b)
+        if (lo == from && hi == to && byLetter == exact) return
+        from = lo; to = hi; exact = byLetter
+        // Bars at the screen edges are not part of a selection that runs past them.
+        chosen = TextModel.cut(items, lo, hi).filterKeys { it == lo.item || it == hi.item || !items[it].noise }
+        changed()
+    }
+    private fun selectWords(a: Int, b: Int) = select(Caret(min(a, b), 0), Caret(max(a, b), items[max(a, b)].text.length), false)
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
         if (w == 0 || h == 0) return
@@ -100,53 +126,43 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
     override fun onDraw(c: Canvas) {
         c.drawColor(Color.BLACK)
         c.drawBitmap(bitmap, m, pic)
-        val rad = context.dp(3).toFloat()
-        items.forEachIndexed { i, it ->
-            rf.set(it.box.l - 2f, it.box.t - 2f, it.box.r + 2f, it.box.b + 2f)
+        if (items.isEmpty()) return
+        c.drawColor(dim)
+        val rad = context.dp(4).toFloat()
+        // Readable lines glow softly, as whole lines.
+        for (b in lineBoxes.values) {
+            rf.set(b.l - 6f, b.t - 3f, b.r + 6f, b.b + 3f)
             m.mapRect(rf)
-            if (!rf.intersects(0f, 0f, width.toFloat(), height.toFloat())) return@forEachIndexed
-            c.drawRoundRect(rf, rad, rad, if (on[i]) chosen else hint)
-            c.drawRoundRect(rf, rad, rad, if (on[i]) chosenEdge else hintEdge)
+            c.drawRoundRect(rf, rad, rad, lineGlow)
         }
-        ends()?.let { (a, b) ->
-            knob(a, true); c.drawCircle(pt[0], pt[1], knobR, knobFill); c.drawCircle(pt[0], pt[1], knobR, knobEdge)
-            knob(b, false); c.drawCircle(pt[0], pt[1], knobR, knobFill); c.drawCircle(pt[0], pt[1], knobR, knobEdge)
+        if (chosen.isEmpty()) return
+        // One continuous band per line, spaces included.
+        chosen.values.groupBy { it.line }.forEach { (l, on) ->
+            val full = lineBoxes[l] ?: return@forEach
+            rf.set(on.minOf { it.box.l }.toFloat(), full.t - 3f, on.maxOf { it.box.r }.toFloat(), full.b + 3f)
+            m.mapRect(rf)
+            c.drawRect(rf, highlight)
         }
-        band?.let { c.drawRect(it, boxPaint) }
+        for (start in listOf(true, false)) {
+            if (!edge(start)) continue
+            val x = pt[0]
+            val y = pt[1]
+            val h = m.mapRadius(lineBoxes[items[(if (start) from else to)!!.item].line]!!.h.toFloat())
+            c.drawLine(x, y - h, x, y, stem)
+            val cx = x + if (start) -knobR * 0.7f else knobR * 0.7f
+            c.drawCircle(cx, y + knobR, knobR, knobFill)
+            c.drawCircle(cx, y + knobR, knobR, knobEdge)
+        }
     }
 
-    private val knobR = context.dp(9).toFloat()
-    private val knobFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF087A5B.toInt() }
-    private val knobEdge = Paint(boxPaint)
-
-    /** First and last selected word when they form one unbroken stretch; only then are there handles. */
-    private fun ends(): Pair<Int, Int>? {
-        val a = on.indexOfFirst { it }
-        if (a < 0) return null
-        val b = on.indexOfLast { it }
-        for (i in a..b) if (!on[i]) return null
-        return a to b
-    }
-
-    /** Puts the centre of a handle in [pt]: under the start of the first word or the end of the last. */
-    private fun knob(i: Int, start: Boolean) {
-        val b = items[i].box
-        pt[0] = (if (start) b.l else b.r).toFloat()
-        pt[1] = b.b.toFloat()
+    /** Puts the bottom of the selection's start or end on screen into [pt]. */
+    private fun edge(start: Boolean): Boolean {
+        val c = (if (start) from else to) ?: return false
+        val it = items[c.item]
+        pt[0] = it.x(c.ch).toFloat()
+        pt[1] = (lineBoxes[it.line] ?: it.box).b + 3f
         m.mapPoints(pt)
-        pt[0] += if (start) -knobR * 0.6f else knobR * 0.6f
-        pt[1] += knobR * 0.9f
-    }
-
-    /** The fixed end of the selection if (x, y) is on a handle, or -1. */
-    private fun grabbedKnob(x: Float, y: Float): Int {
-        val (a, b) = ends() ?: return -1
-        val reach = context.dp(22)
-        knob(b, false)
-        val db = hypot(pt[0] - x, pt[1] - y)
-        knob(a, true)
-        val da = hypot(pt[0] - x, pt[1] - y)
-        return if (min(da, db) > reach) -1 else if (db <= da) a else b
+        return true
     }
 
     private fun toImage(x: Float, y: Float): Pair<Int, Int> {
@@ -155,43 +171,37 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
         return pt[0].toInt() to pt[1].toInt()
     }
 
-    private fun reach(dp: Int): Int = inv.mapRadius(context.dp(dp).toFloat()).toInt()
-
-    private fun hit(x: Float, y: Float): Int {
+    private fun wordAt(x: Float, y: Float): Int {
         val (ix, iy) = toImage(x, y)
-        return TextModel.hit(items, ix, iy, reach(14))
+        return TextModel.wordAt(items, ix, iy, inv.mapRadius(context.dp(16).toFloat()).toInt())
     }
 
     private val taps = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            val i = hit(e.x, e.y)
-            if (i >= 0 && !multi) {
-                val whole = if (on[i]) null else found.filter { i in it.items }.minByOrNull { it.kind.ordinal }
-                if (whole != null) whole.items.forEach { on[it] = true } else on[i] = !on[i]
-                changed()
-            }
+            if (multi) return true
+            val i = wordAt(e.x, e.y)
+            if (i < 0) { clear(); return true }
+            val whole = found.filter { i in it.items }.minByOrNull { it.kind.ordinal }
+            if (whole != null) selectWords(whole.items.first, whole.items.last) else selectWords(i, i)
             return true
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            val i = hit(e.x, e.y)
-            if (i >= 0 && !multi) group { it.block == items[i].block }
+            val i = wordAt(e.x, e.y)
+            if (i >= 0 && !multi) {
+                val block = items.indices.filter { items[it].block == items[i].block }
+                selectWords(block.first(), block.last())
+            }
             return true
         }
         override fun onLongPress(e: MotionEvent) {
-            val i = hit(e.x, e.y)
-            if (i >= 0 && !multi && !dragging) {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                group { it.line == items[i].line }
-            }
+            val i = wordAt(e.x, e.y)
+            if (i < 0 || multi || dragging || fixed != null) return
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            selectWords(i, i)
+            anchorWord = i // keep holding and drag to extend
         }
     })
-
-    private fun group(match: (Item) -> Boolean) {
-        handled = true
-        items.forEachIndexed { k, it -> if (match(it)) on[k] = true }
-        changed()
-    }
 
     private var focusX = 0f
     private var focusY = 0f
@@ -232,29 +242,27 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         pinch.onTouchEvent(e)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            downX = e.x; downY = e.y
+            multi = false; dragging = false; anchorWord = -1
+            before = from to to
+            grabHandle(e.x, e.y)
+        }
         taps.onTouchEvent(e)
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = e.x; downY = e.y
-                multi = false; dragging = false; handled = false; band = null
-                val fixed = grabbedKnob(e.x, e.y)
-                resizing = fixed >= 0
-                anchor = if (resizing) fixed else hit(e.x, e.y)
-                last = -1
-                before = on.copyOf()
-            }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (dragging && before.size == on.size) { before.copyInto(on); changed() }
-                multi = true; dragging = false; band = null
-                invalidate()
+                val (a, b) = before
+                if (dragging) { if (a != null && b != null) select(a, b, exact) else clear() }
+                multi = true; dragging = false; fixed = null
+                lens.dismiss()
             }
-            MotionEvent.ACTION_MOVE -> if (!multi && !handled) {
+            MotionEvent.ACTION_MOVE -> if (!multi && items.isNotEmpty()) {
                 if (!dragging && hypot(e.x - downX, e.y - downY) > slop) dragging = true
-                // A handle sits below its word, so aim a little above the finger.
-                if (dragging && before.size == on.size) drag(e.x, if (resizing) e.y - knobR * 2 else e.y)
+                if (dragging) drag(e.x, e.y)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                band = null
+                fixed = null
+                lens.dismiss()
                 lastTouchY = if (height > 0) e.y / height else 0f
                 changed()
             }
@@ -262,24 +270,40 @@ class SelectView(context: Context, private val bitmap: Bitmap) : View(context) {
         return true
     }
 
-    private fun drag(x: Float, y: Float) {
-        if (anchor >= 0) {
-            val (ix, iy) = toImage(x, y)
-            val i = TextModel.nearest(items, ix, iy, reach(60))
-            if (i < 0 || i == last) return
-            if (last >= 0) performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
-            last = i
-            if (resizing) on.fill(false) else before.copyInto(on)
-            for (k in min(anchor, i)..max(anchor, i)) on[k] = true
-        } else {
-            val b = RectF(min(downX, x), min(downY, y), max(downX, x), max(downY, y))
-            band = b
-            before.copyInto(on)
-            val (l, t) = toImage(b.left, b.top)
-            val (r, bt) = toImage(b.right, b.bottom)
-            val sel = Box(l, t, r, bt)
-            items.forEachIndexed { k, it -> if (sel.has(it.box.cx, it.box.cy)) on[k] = true }
+    private fun grabHandle(x: Float, y: Float) {
+        fixed = null
+        if (chosen.isEmpty()) return
+        var nearest = context.dp(26).toFloat()
+        for (start in listOf(false, true)) {
+            edge(start)
+            val d = hypot(pt[0] - x, pt[1] + knobR - y)
+            if (d < nearest) {
+                nearest = d
+                fixed = if (start) to else from
+                grabDx = pt[0] - x
+                grabDy = pt[1] - m.mapRadius(items[(if (start) from else to)!!.item].box.h / 2f) - y
+            }
         }
-        changed()
+    }
+
+    private fun drag(x: Float, y: Float) {
+        val keep = fixed
+        val was = from to to
+        if (keep != null) {
+            // Letter by letter, measured from the text rather than from under the finger.
+            val (ix, iy) = toImage(x + grabDx, y + grabDy)
+            val c = TextModel.caretAt(items, ix, iy) ?: return
+            if (c != keep) select(keep, c, true)
+            lens.show(x + grabDx, y + grabDy)
+        } else {
+            if (anchorWord < 0) {
+                val (ax, ay) = toImage(downX, downY)
+                anchorWord = TextModel.caretAt(items, ax, ay)?.item ?: return
+            }
+            val (ix, iy) = toImage(x, y)
+            val c = TextModel.caretAt(items, ix, iy) ?: return
+            selectWords(anchorWord, c.item)
+        }
+        if (was != (from to to)) performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
     }
 }

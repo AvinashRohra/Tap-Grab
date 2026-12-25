@@ -35,7 +35,8 @@ class CopyService : AccessibilityService() {
     private lateinit var wm: WindowManager
     private lateinit var prefs: Prefs
     private var bubble: ImageView? = null
-    private var panel: SelectPanel? = null
+    private var panel: View? = null
+    private var scroll: ScrollGrab? = null
     private var busy = false
 
     override fun onServiceConnected() {
@@ -92,46 +93,65 @@ class CopyService : AccessibilityService() {
         busy = true
         bubble?.visibility = View.INVISIBLE
         // Give the screen a moment to redraw without the button.
-        main.postDelayed({ shoot(copyAll, true) }, 90)
+        main.postDelayed({ shoot(copyAll) }, 90)
     }
 
-    private fun shoot(copyAll: Boolean, retry: Boolean) {
+    /** Takes one picture of the screen. [then] runs on the worker thread; null means it failed. */
+    private fun picture(retry: Boolean = true, then: (Bitmap?) -> Unit) {
         takeScreenshot(Display.DEFAULT_DISPLAY, worker, object : TakeScreenshotCallback {
-            override fun onSuccess(s: ScreenshotResult) {
-                val bmp = try {
-                    s.hardwareBuffer.use { b ->
-                        Bitmap.wrapHardwareBuffer(b, s.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
-                    }
-                } catch (e: Exception) { null }
-                if (bmp == null) fail("Couldn't capture the screen") else process(bmp, copyAll)
-            }
+            override fun onSuccess(s: ScreenshotResult) = then(try {
+                s.hardwareBuffer.use { b -> Bitmap.wrapHardwareBuffer(b, s.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false) }
+            } catch (e: Exception) { null })
             override fun onFailure(code: Int) {
-                if (code == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && retry) main.postDelayed({ shoot(copyAll, false) }, 450)
-                else fail("Couldn't capture the screen (error $code)")
+                if (code == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && retry) main.postDelayed({ picture(false, then) }, 450)
+                else then(null)
             }
         })
     }
 
     /** Worker thread. */
-    private fun process(bmp: Bitmap, copyAll: Boolean) {
-        val screen = UiReader.read(this) // before our own window covers the app
-        if (!copyAll) main.post { openPanel(bmp) }
-        val ocr = try {
-            Ocr.read(bmp, prefs.hindi)
-        } catch (e: Exception) {
-            main.post { toast("Picture text couldn't be read; showing app text only") }
-            emptyList()
+    private fun ocr(bmp: Bitmap): List<OcrBlock> = try {
+        Ocr.read(bmp, prefs.hindi)
+    } catch (e: Exception) {
+        emptyList() // the app's own text is still used
+    }
+
+    /** One screen while scrolling. [hide] covers our own button. [then] runs on the worker thread. */
+    fun readScreen(hide: List<Box>, then: (List<Item>?) -> Unit) = picture { bmp ->
+        if (bmp == null) then(null) else {
+            val screen = UiReader.read(this)
+            then(TextModel.words(ocr(bmp), screen.ui, screen.bars + hide))
         }
-        val words = TextModel.words(ocr, screen.ui, screen.bars)
-        val elements = TextModel.elements(screen.ui, screen.bars)
+    }
+
+    private fun shoot(copyAll: Boolean) = picture { bmp ->
+        if (bmp == null) { fail("Couldn't capture the screen"); return@picture }
+        val screen = UiReader.read(this) // before our own window covers the app
+        var select: SelectPanel? = null
+        if (!copyAll) main.post { select = openSelect(bmp) }
+        val words = TextModel.words(ocr(bmp), screen.ui, screen.bars)
         val found = Smart.find(words)
         main.post {
             if (copyAll) {
                 val text = Smart.text(words, prefs.format) { !words[it].noise }
                 if (text.isEmpty()) toast("No text found") else { copyText(text); toast("Copied everything on screen") }
                 finished()
-            } else panel?.show(words, elements, found)
+            } else if (select === panel) select?.show(words, found)
         }
+    }
+
+    private fun startScroll(words: List<Item>, from: Item?) {
+        closePanel()
+        busy = true
+        bubble?.visibility = View.INVISIBLE
+        scroll = ScrollGrab(this, main, wm, words, from) { items ->
+            scroll = null
+            val text = Smart.text(items, prefs.format) { true }
+            if (text.isEmpty()) { toast("No text found"); finished() } else {
+                copyText(text)
+                show(ResultPanel(this, items, ::closePanel), PixelFormat.TRANSLUCENT)
+            }
+        }.also { it.start() }
     }
 
     private fun fail(msg: String) {
@@ -143,15 +163,18 @@ class CopyService : AccessibilityService() {
         bubble?.visibility = View.VISIBLE
     }
 
-    private fun openPanel(bmp: Bitmap) {
-        if (instance == null || !prefs.on) { finished(); return }
-        val p = SelectPanel(this, bmp, ::closePanel)
+    private fun openSelect(bmp: Bitmap): SelectPanel? {
+        if (instance == null || !prefs.on) { finished(); return null }
+        return SelectPanel(this, bmp, ::startScroll, ::closePanel).also { show(it, PixelFormat.OPAQUE) }
+    }
+
+    private fun show(p: View, format: Int) {
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-            PixelFormat.OPAQUE
+            format
         )
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         lp.setFitInsetsTypes(0)
@@ -166,6 +189,8 @@ class CopyService : AccessibilityService() {
     }
 
     private fun closePanel() {
+        scroll?.cancel()
+        scroll = null
         panel?.let { try { wm.removeView(it) } catch (e: RuntimeException) { } }
         panel = null
         finished()

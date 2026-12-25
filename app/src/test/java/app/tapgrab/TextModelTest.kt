@@ -33,7 +33,7 @@ class TextModelTest {
         assertEquals("faint", all(TextModel.words(emptyList(), ui)))
     }
     @Test fun repeatedPrefixOfLongTextAligns() {
-        assertEquals(listOf(2, 3), TextModel.align(listOf("gamma", "de1ta"), listOf("alpha", "beta", "gamma", "delta")).toList())
+        assertEquals(listOf(2, 3), TextModel.align(listOf("gamma", "de1ta"), listOf("alpha", "beta", "gamma", "delta")).first.map { it.single() })
     }
     @Test fun hindiComesFromTheHindiModel() {
         val latin = listOf(block(line("HHA qff", 0, 0)), block(line("English here", 0, 100)))
@@ -44,15 +44,41 @@ class TextModelTest {
         val ocr = listOf(block(line("right", 300, 0)), block(line("below", 0, 50)), block(line("left", 0, 3)))
         assertEquals("left\nright\nbelow", all(TextModel.words(ocr, emptyList())))
     }
-    @Test fun containersRepeatingAChildAreSkipped() {
-        val ui = listOf(UiText("Pay", Box(0, 0, 200, 80), true), UiText("Pay", Box(50, 20, 100, 60), false), UiText("Cut off title in full", Box(0, 100, 90, 120), false))
-        assertEquals(listOf("Pay", "Cut off title in full"), TextModel.elements(ui).map { it.text })
+    @Test fun wordsSplitOrRunTogetherAreRepaired() {
+        val ui = listOf(UiText("The notification bar opens quickly", Box(0, 0, 900, 40), false))
+        val split = TextModel.words(listOf(block(line("The notifi cation bar opens quickly", 0, 0))), ui)
+        assertEquals(listOf("The", "notification", "bar", "opens", "quickly"), split.map { it.text })
+        assertEquals("The notification bar opens quickly", all(TextModel.words(listOf(block(line("The notificationbar opens quickly", 0, 0))), ui)))
+        assertEquals("notification bar opens", all(TextModel.words(listOf(block(line("notification bar opens", 0, 0))), ui)))
     }
-    @Test fun touchPicksSmallestThenNearest() {
-        val items = listOf(Item("big", Box(0, 0, 500, 500), 0, 0), Item("small", Box(10, 10, 60, 30), 1, 1), Item("far", Box(600, 0, 650, 20), 2, 2))
-        assertEquals(1, TextModel.hit(items, 20, 20, 30))
-        assertEquals(2, TextModel.hit(items, 590, 10, 30))
-        assertEquals(-1, TextModel.hit(items, 900, 900, 30))
-        assertTrue(TextModel.nearest(items, 595, 25, 30) == 2)
+
+    private fun select(items: List<Item>, a: Caret, b: Caret): String {
+        val c = TextModel.cut(items, minOf(a, b), maxOf(a, b))
+        return Smart.text(items.mapIndexed { i, it -> c[i] ?: it }, Smart.Format.LINES, true) { it in c }
+    }
+
+    @Test fun selectionGoesToTheExactLetter() {
+        val i = TextModel.words(listOf(block(line("Hello world", 0, 0), line("second line", 0, 30))), emptyList())
+        assertEquals("llo wor", select(i, TextModel.caretAt(i, 21, 10)!!, TextModel.caretAt(i, 91, 10)!!))
+        assertEquals("world\nsec", select(i, TextModel.caretAt(i, 58, 10)!!, TextModel.caretAt(i, 31, 40)!!))
+        // Past the end of a line, below everything and backwards all behave.
+        assertEquals("Hello world", select(i, TextModel.caretAt(i, 900, 12)!!, TextModel.caretAt(i, -50, 5)!!))
+        assertEquals("Hello world\nsecond line", select(i, TextModel.caretAt(i, 0, 0)!!, TextModel.caretAt(i, 999, 999)!!))
+        assertEquals(1, TextModel.wordAt(i, 70, 10, 5))
+        assertEquals(-1, TextModel.wordAt(i, 70, 300, 20))
+    }
+
+    @Test fun everyLetterPairSelectsExactlyThatText() {
+        var n = 0
+        val full = listOf("Pay ₹1,299 to", "asha@okaxis by", "नमस्ते 5 pm")
+        val i = TextModel.words(listOf(block(*full.mapIndexed { k, s -> line(s, 0, k * 30) }.toTypedArray())), emptyList())
+        val flat = full.joinToString("\n")
+        val at = mutableListOf<Pair<Caret, Int>>()
+        var pos = 0
+        i.forEachIndexed { k, it -> for (c in 0..it.text.length) at += Caret(k, c) to pos + c; pos += it.text.length + 1 }
+        for ((a, x) in at) for ((b, y) in at) if (x < y) {
+            assertEquals(flat.substring(x, y).trim(), select(i, a, b)); n++
+        }
+        println("selections: $n")
     }
 }

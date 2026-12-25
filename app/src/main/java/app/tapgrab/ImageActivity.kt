@@ -26,11 +26,11 @@ class ImageActivity : Activity() {
                 }.let { if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false) } ?: error("decode failed")
                 var panel: SelectPanel? = null
                 runOnUiThread {
-                    if (!isDestroyed) panel = SelectPanel(this, bmp, ::finish).also { setContentView(it) }
+                    if (!isDestroyed) panel = SelectPanel(this, bmp, null, ::finish).also { setContentView(it) }
                 }
                 val words = TextModel.words(Ocr.read(bmp, hindi), emptyList())
                 val found = Smart.find(words)
-                runOnUiThread { panel?.show(words, emptyList(), found) }
+                runOnUiThread { panel?.show(words, found) }
             } catch (e: Exception) {
                 runOnUiThread { toast("Couldn't read that image"); finish() }
             }

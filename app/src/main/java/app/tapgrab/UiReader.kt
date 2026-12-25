@@ -15,6 +15,29 @@ object UiReader {
     private const val MAX_NODES = 5000
     private const val MAX_MS = 900L
 
+    /** The biggest scrolling part of the current app, or the whole screen. */
+    fun scrollArea(service: AccessibilityService): Box {
+        val size = service.resources.displayMetrics
+        val screen = Box(0, 0, size.widthPixels, size.heightPixels)
+        val r = Rect()
+        var best: Box? = null
+        try {
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            service.rootInActiveWindow?.let(stack::addLast)
+            var n = 0
+            while (stack.isNotEmpty() && n++ < 1500) {
+                val node = stack.removeLast()
+                if (node.isScrollable && node.isVisibleToUser) {
+                    node.getBoundsInScreen(r)
+                    val b = r.toBox()
+                    if (b.area > (best?.area ?: 0)) best = b
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let(stack::addLast)
+            }
+        } catch (e: RuntimeException) { }
+        return best?.takeIf { it.area > screen.area / 5 } ?: screen
+    }
+
     fun read(service: AccessibilityService): ScreenText {
         if (Build.VERSION.SDK_INT >= 33) service.clearCache()
         val out = mutableListOf<UiText>()
